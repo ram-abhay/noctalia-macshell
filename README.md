@@ -32,7 +32,13 @@ Upstream's own README is kept as [README.upstream.md](README.upstream.md). Based
 
 ## Install (per machine)
 
-Needs `quickshell` (and `qt6-shadertools` for the glass shader), both from the CachyOS repos.
+Needs `quickshell` (and `qt6-shadertools` for the glass shader), both from the CachyOS repos. MacShell's optional tools
+switch features off silently when missing (see the table in [README.upstream.md](README.upstream.md#optional-missing-tools-just-disable-that-feature)); this
+fork's install on the laptop uses:
+
+```bash
+sudo pacman -S --needed awww papirus-icon-theme grim slurp wl-clipboard cliphist brightnessctl hyprpicker hyprsunset wf-recorder inotify-tools
+```
 
 ```bash
 git clone -b noctalia-macshell https://github.com/ram-abhay/noctalia-macshell ~/Dokumente/noctalia-macshell
@@ -64,6 +70,16 @@ The choice is remembered (`~/.local/state/noctalia-macshell/current-shell`) and 
 **Safety:** if MacShell does not answer within 20 seconds after a switch, or crashes 6 times in a row right after starting, Noctalia is started again on its own. The keybinds are in the compositor, so `Super+Ctrl+Alt+N` works even when the shell is dead.
 
 Logs: `~/.local/state/noctalia-macshell/shell-switch.log`, `~/.local/state/macshell/MacShell.log`.
+
+## Hyprland config notes
+
+`hypr/shell-switch.lua` adds MacShell's layer rules (blur with `ignore_alpha`, `xray = false`). Two things in your own
+`hyprland.lua` can still break the glass:
+
+- `decoration.blur.enabled` must be true (upstream's note).
+- A rule that turns blur off for all windows (end-4: `hl.window_rule({ match = { class = ".*" }, no_blur = true })`)
+  also hits MacShell's Settings / About / Clock windows, whose sidebars are see-through. Add after it:
+  `hl.window_rule({ match = { class = "^(org.quickshell)$" }, no_blur = false, xray = false })`
 
 ## How it works on niri
 

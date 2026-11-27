@@ -23,3 +23,6 @@
 - `setup.sh install|uninstall --only niri|hyprland`; Hyprland install no longer adds a second `require("shell-switch")`.
 - `hypr/shell-switch.lua`: MacShell's layer rules (blur with `ignore_alpha`) and Noctalia's.
 - MacBar: app name now updates once Quickshell has read the .desktop files (showed the app id right after start).
+- Hyprland: `hypr/shell-switch.lua` sets `xray = false` on MacShell's glass layers. With `decoration.blur.xray` on (end-4 sets it), the bar / Dock blurred only the wallpaper, not the windows behind them.
+- Docs: list of optional packages (screenshots need `grim` + `slurp`, brightness keys `brightnessctl`, ...).
+- Docs: MacShell's Settings window needs window blur; configs that disable blur for all windows (end-4) need an `org.quickshell` exception.
