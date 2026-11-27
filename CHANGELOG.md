@@ -18,3 +18,8 @@
 - Fix: Quickshell crashed (SIGSEGV in `QIcon::pixmap`) about 6 s after start with Papirus icons, because quickshell 0.3.2 is built for Qt 6.12.0 and Qt 6.12.1 is installed. `macshell-start` now detects the mismatch and uses Adwaita icons until quickshell is rebuilt.
 - Fix: crashes a few seconds after start looped forever (the guard only counted crashes under 5 s). Now 4 crashes within 2 minutes hand over to Noctalia.
 - Known: the menu bar shows the app id (`com.anthropic.Claude`) instead of the app name on niri.
+- Two login sessions on the laptop: niri + Noctalia (switcher removed from niri with `setup.sh uninstall --only niri`; niri config identical to the original) and a new Hyprland 0.57 session with MacShell (`~/.config/hypr/hyprland.lua`, not in this repo; `hypr/shell-switch.lua` linked and required).
+- `shell-switch` remembers the shell per compositor (`current-shell-niri`, `current-shell-hyprland`); default MacShell on Hyprland, Noctalia elsewhere.
+- `setup.sh install|uninstall --only niri|hyprland`; Hyprland install no longer adds a second `require("shell-switch")`.
+- `hypr/shell-switch.lua`: MacShell's layer rules (blur with `ignore_alpha`) and Noctalia's.
+- MacBar: app name now updates once Quickshell has read the .desktop files (showed the app id right after start).

@@ -2210,6 +2210,9 @@ Scope {
         // MacShell's own windows (all "org.quickshell")
         if (activeAppId === "org.quickshell") return (activeTl.title === "Clock" || activeTl.title === "App Store") ? I18n.tr(activeTl.title)
                                                      : (activeTl.title === "macshell Settings" ? I18n.tr("System Settings") : "MacShell");
+        // noctalia-macshell: depend on the entry list, so the name updates once Quickshell has finished reading the
+        // .desktop files (it does that in the background after start; before, byId() finds nothing)
+        var loaded = DesktopEntries.applications.values.length;
         var e = lookup(activeAppId);
         return e ? e.name : activeAppId;
     }

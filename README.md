@@ -23,6 +23,13 @@ Upstream's own README is kept as [README.upstream.md](README.upstream.md). Based
 | Wallpaper colours for shell + terminals | not started |
 | Battery mode | not started |
 
+## Two ways to use it
+
+| | How |
+|---|---|
+| **Separate login sessions** (laptop, recommended) | niri + Noctalia and Hyprland + MacShell side by side, picked at the login screen. `bash setup.sh install --only hyprland` on the Hyprland side; niri stays stock. The shell choice is remembered per compositor (Hyprland defaults to MacShell, niri to Noctalia). |
+| **Switch inside one session** | `bash setup.sh install` adds the switcher to niri and/or Hyprland; switch with the launcher entries or `Super+Ctrl+Alt+M` / `+N`. On niri this needs the translator below. |
+
 ## Install (per machine)
 
 Needs `quickshell` (and `qt6-shadertools` for the glass shader), both from the CachyOS repos.
@@ -42,7 +49,7 @@ bash ~/Dokumente/noctalia-macshell/setup.sh install
 
 Nothing is restarted, and the saved shell starts as Noctalia, so the next login looks the same as before.
 
-`bash setup.sh status` shows what is installed. `bash setup.sh uninstall` undoes all of it.
+`bash setup.sh status` shows what is installed. `bash setup.sh uninstall` undoes all of it; `uninstall --only niri` (or `hyprland`) removes just that compositor's part.
 
 ## Switching shells
 

@@ -4,6 +4,7 @@
 #   bash setup.sh install     snapshot your config, link the scripts, add the launcher entries and compositor snippet
 #   bash setup.sh uninstall   undo everything install did (Noctalia autostart comes back)
 #   bash setup.sh status      show what is installed
+#   ... install|uninstall --only niri|hyprland    just that compositor's part
 #
 # Everything install changes is marked with "[noctalia-macshell]" so uninstall can find it again.
 # Snapshots: ~/.local/share/noctalia-macshell/backups/<timestamp>/  (restore with: bash setup.sh restore [timestamp])
@@ -113,7 +114,7 @@ hypr_install() {
     if [ -f "$lua" ]; then
         echo "Hyprland (Lua):"
         link "$REPO/hypr/shell-switch.lua" "$CONF/hypr/shell-switch.lua"
-        grep -qF "$MARK" "$lua" || printf '\nrequire("shell-switch") -- %s shell switcher, delete this line to undo\n' "$MARK" >> "$lua"
+        grep -qE '^[[:space:]]*require\(\s*"shell-switch"\s*\)' "$lua" || printf '\nrequire("shell-switch") -- %s shell switcher, delete this line to undo\n' "$MARK" >> "$lua"
         sed -i -E "/$MARK_RE/! s#^([[:space:]]*)(.*exec(_cmd)?[[:space:]]*\(?[[:space:]]*[\"']noctalia[\"'].*)\$#\1-- $MARK \2#" "$lua"
         say "check that no other line in hyprland.lua starts noctalia or macshell-start"
     elif [ -f "$conf" ]; then
@@ -158,13 +159,19 @@ install() {
         sed "s#@HOME@#$HOME#g" "$d" > "$APPS/$(basename "$d")"; say "wrote $APPS/$(basename "$d")"
     done
     command -v update-desktop-database >/dev/null && update-desktop-database "$APPS" >/dev/null 2>&1 || true
-    niri_install
-    hypr_install
+    [ "$ONLY" = hyprland ] || niri_install
+    [ "$ONLY" = niri ] || hypr_install
     echo
     echo "Done. Nothing was restarted: the shell you are running now keeps running."
     echo "Switch from the app launcher ('Switch Shell: ...'), with Super+Ctrl+Alt+M / +N, or run: shell-switch macshell"
 }
 uninstall() {
+    if [ -n "$ONLY" ]; then
+        echo "Removing the noctalia-macshell switcher from $ONLY only (scripts, links and the other compositor stay)"
+        snapshot
+        if [ "$ONLY" = niri ]; then niri_uninstall; else hypr_uninstall; fi
+        echo; echo "Done."; return 0
+    fi
     echo "Removing the noctalia-macshell shell switcher"
     snapshot
     [ -x "$BIN/shell-switch" ] && "$BIN/shell-switch" noctalia || true
@@ -186,6 +193,10 @@ status() {
     [ -x "$BIN/shell-switch" ] && "$BIN/shell-switch" status
     echo "snapshots: $(ls "$BACKUPS" 2>/dev/null | grep -v LATEST | wc -l) in $BACKUPS"
 }
+
+# --only niri|hyprland: install / uninstall just that compositor's part (scripts and links are shared and stay)
+ONLY=""
+if [ "${2:-}" = "--only" ]; then ONLY="${3:-}"; case "$ONLY" in niri|hyprland) ;; *) die "--only takes niri or hyprland" ;; esac; fi
 
 case "${1:-}" in
     install) install ;;
