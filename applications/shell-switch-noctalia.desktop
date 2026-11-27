@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Switch Shell: Noctalia
+GenericName=Desktop shell switcher
+Comment=Stop MacShell and start Noctalia
+Keywords=shell;switch;noctalia;bar;desktop;
+Exec=@HOME@/.local/bin/shell-switch noctalia
+Icon=noctalia
+Terminal=false
+Categories=Settings;DesktopSettings;

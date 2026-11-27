@@ -1,0 +1,10 @@
+// noctalia-macshell: shell switcher for niri.
+// Included from ~/.config/niri/config.kdl by setup.sh (remove the include line to undo).
+// Starts the shell you picked last (Noctalia by default) and adds two emergency keys.
+
+spawn-sh-at-startup "~/.local/bin/shell-switch --autostart"
+
+binds {
+    Mod+Ctrl+Alt+N hotkey-overlay-title="Shell: switch to Noctalia" { spawn-sh "~/.local/bin/shell-switch noctalia"; }
+    Mod+Ctrl+Alt+M hotkey-overlay-title="Shell: switch to MacShell" { spawn-sh "~/.local/bin/shell-switch macshell"; }
+}

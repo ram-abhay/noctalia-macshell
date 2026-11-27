@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Switch Shell: MacShell
+GenericName=Desktop shell switcher
+Comment=Stop Noctalia and start MacShell (falls back to Noctalia if it fails)
+Keywords=shell;switch;macshell;liquid;glass;bar;dock;desktop;
+Exec=@HOME@/.local/bin/shell-switch macshell
+Icon=@HOME@/.config/quickshell/MacShell/apple-logo-white.svg
+Terminal=false
+Categories=Settings;DesktopSettings;

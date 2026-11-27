@@ -1,0 +1,101 @@
+#!/bin/sh
+# shell-switch: switch the desktop shell between Noctalia and MacShell (noctalia-macshell fork).
+# Works on niri and Hyprland. The choice is remembered and used at the next login.
+#
+#   shell-switch noctalia     stop MacShell, start Noctalia
+#   shell-switch macshell     stop Noctalia, start MacShell (falls back to Noctalia if it fails)
+#   shell-switch toggle       switch to the other one
+#   shell-switch status       print the running and the saved shell
+#   shell-switch --autostart  start the saved shell (used by the compositor's autostart line)
+#
+# Safety: if MacShell does not come up within 10 seconds, Noctalia is started again automatically.
+# Log: ~/.local/state/noctalia-macshell/shell-switch.log
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/noctalia-macshell"
+SAVED="$STATE_DIR/current-shell"
+LOG="$STATE_DIR/shell-switch.log"
+QS_NAME="MacShell"
+PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; export PATH
+
+mkdir -p "$STATE_DIR"
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+say() { # say <urgency> <text>: desktop notification if a notification daemon is up, always the log and stderr
+    log "$2"; echo "shell-switch: $2" >&2
+    command -v notify-send >/dev/null 2>&1 && notify-send -a "Shell switch" -u "$1" "Shell switch" "$2" >/dev/null 2>&1 &
+}
+
+noctalia_running() { pgrep -u "$(id -u)" -x noctalia >/dev/null 2>&1; }
+macshell_running() { pgrep -u "$(id -u)" -f "(^|/)(qs|quickshell)( .*)? (-c|--config) $QS_NAME( |\$)" >/dev/null 2>&1; }
+macshell_installed() { command -v qs >/dev/null 2>&1 && [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/$QS_NAME/shell.qml" ]; }
+
+running() {
+    if macshell_running; then echo macshell
+    elif noctalia_running; then echo noctalia
+    else echo none; fi
+}
+saved() { s=$(cat "$SAVED" 2>/dev/null); case "$s" in macshell|noctalia) echo "$s" ;; *) echo noctalia ;; esac; }
+
+wait_gone() { # wait_gone <check function>: up to 5 s
+    i=0; while "$1" && [ "$i" -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+}
+
+stop_noctalia() {
+    noctalia_running || return 0
+    log "stopping noctalia"
+    pkill -u "$(id -u)" -x noctalia; wait_gone noctalia_running
+    noctalia_running && pkill -KILL -u "$(id -u)" -x noctalia
+}
+stop_macshell() {
+    # stop the restart loop first, then the shell itself
+    pkill -u "$(id -u)" -f '(^|/)macshell-start( |$)' 2>/dev/null
+    macshell_running || return 0
+    log "stopping MacShell"
+    qs kill -c "$QS_NAME" >/dev/null 2>&1 || pkill -u "$(id -u)" -f "(qs|quickshell)( .*)? (-c|--config) $QS_NAME"
+    wait_gone macshell_running
+    macshell_running && pkill -KILL -u "$(id -u)" -f "(qs|quickshell)( .*)? (-c|--config) $QS_NAME"
+}
+
+start_noctalia() {
+    stop_macshell
+    noctalia_running || { log "starting noctalia"; setsid -f noctalia >/dev/null 2>&1; }
+    echo noctalia > "$SAVED"
+}
+
+start_macshell() {
+    if ! macshell_installed; then
+        say critical "MacShell is not installed (~/.config/quickshell/$QS_NAME missing). Staying on Noctalia."
+        start_noctalia; return 1
+    fi
+    stop_noctalia
+    log "starting MacShell"
+    setsid -f "$HOME/.local/bin/macshell-start" "$QS_NAME" >/dev/null 2>&1
+    # health check: process alive and answering IPC within 10 s, otherwise go back to Noctalia
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if macshell_running && qs ipc -c "$QS_NAME" show >/dev/null 2>&1; then
+            echo macshell > "$SAVED"; log "MacShell is up"; return 0
+        fi
+        sleep 0.2; i=$((i + 1))
+    done
+    say critical "MacShell did not start (see ~/.local/state/macshell/$QS_NAME.log). Switched back to Noctalia."
+    start_noctalia
+    return 1
+}
+
+case "${1:-status}" in
+    noctalia)  start_noctalia ;;
+    macshell)  start_macshell ;;
+    toggle)    if [ "$(running)" = macshell ]; then start_noctalia; else start_macshell; fi ;;
+    --autostart)
+        # wait for the Wayland socket (up to 20 s), then start whatever was chosen last time
+        i=0
+        while [ "$i" -lt 100 ]; do
+            [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$WAYLAND_DISPLAY" ] && break
+            sleep 0.2; i=$((i + 1))
+        done
+        log "autostart: saved shell is $(saved)"
+        if [ "$(saved)" = macshell ]; then start_macshell; else start_noctalia; fi ;;
+    status)    echo "running: $(running)"; echo "saved:   $(saved)" ;;
+    -h|--help|help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) echo "usage: shell-switch noctalia|macshell|toggle|status" >&2; exit 2 ;;
+esac
