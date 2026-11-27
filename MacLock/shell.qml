@@ -147,7 +147,7 @@ ShellRoot {
     PamContext {
         id: pam
         configDirectory: "/etc/pam.d"
-        config: "hyprlock"
+        config: Quickshell.env("MACLOCK_PAM") || "hyprlock"   // noctalia-macshell: MACLOCK_PAM=login when hyprlock is not installed
         onPamMessage: {
             if (this.responseRequired) this.respond(lockState.pass);
         }

@@ -1,6 +1,8 @@
 #!/bin/sh
 # Each WlSessionLock instance is used once. Start a fresh IPC-capable instance per lock.
 set -u
+# noctalia-macshell: without hyprlock's PAM file use the login stack (hyprlock's file is just `auth include login`)
+[ -f /etc/pam.d/hyprlock ] || export MACLOCK_PAM="${MACLOCK_PAM:-login}"
 
 get_state() {
     qs -c MacLock ipc call lockscreen state 2>/dev/null || true

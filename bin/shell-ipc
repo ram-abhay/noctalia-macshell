@@ -1,0 +1,88 @@
+#!/bin/sh
+# shell-ipc: one command for shell keybinds, whichever shell is running.
+# Takes Noctalia's `noctalia msg` arguments. With Noctalia running they are passed on unchanged; with MacShell running
+# they are translated to MacShell's IPC (qs -c MacShell ipc call ...) or a plain system command.
+#
+#   shell-ipc panel-toggle launcher        same as: noctalia msg panel-toggle launcher
+#
+# setup.sh generates the compositor keybinds that call this (niri: ~/.config/niri/cfg/shell-binds.kdl).
+PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; export PATH
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+mac() { qs -c MacShell ipc call "$@" >/dev/null 2>&1; }
+note() { command -v notify-send >/dev/null 2>&1 && notify-send -a "Shell" -t 2500 "MacShell" "$1"; }
+
+lock() {
+    # MacLock: same password check as hyprlock (/etc/pam.d/hyprlock), or /etc/pam.d/login when hyprlock is not installed
+    if [ -f "$CONF/quickshell/MacLock/lock-via-ipc.sh" ]; then
+        [ -f /etc/pam.d/hyprlock ] || export MACLOCK_PAM=login
+        sh "$CONF/quickshell/MacLock/lock-via-ipc.sh" && return 0
+    fi
+    # never pretend to lock: hand over to Noctalia's lock screen if MacLock is missing or failed
+    note "MacLock failed, locking with Noctalia instead"
+    setsid -f noctalia >/dev/null 2>&1
+    i=0; while [ "$i" -lt 25 ] && ! noctalia msg session lock >/dev/null 2>&1; do sleep 0.2; i=$((i + 1)); done
+}
+
+media() { # media <PlayPause|Next|Previous>: first MPRIS player on the session bus
+    p=$(busctl --user --no-legend list 2>/dev/null | awk '$1 ~ /^org\.mpris\.MediaPlayer2\./ {print $1; exit}')
+    [ -n "$p" ] && gdbus call --session --dest "$p" --object-path /org/mpris/MediaPlayer2 --method "org.mpris.MediaPlayer2.Player.$1" >/dev/null 2>&1
+}
+
+if pgrep -u "$(id -u)" -x noctalia >/dev/null 2>&1; then
+    exec noctalia msg "$@"
+fi
+if ! pgrep -u "$(id -u)" -f "(qs|quickshell)( .*)? (-c|--config) MacShell( |\$)" >/dev/null 2>&1; then
+    # no shell at all: still make the safety-relevant keys work
+    case "$1 ${2:-}" in
+        "session lock"|"session suspend") lock; [ "${2:-}" = suspend ] && systemctl suspend ;;
+        "volume-up "*) wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+ ;;
+        "volume-down "*) wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
+        "volume-mute "*) wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
+        "mic-mute "*) wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle ;;
+    esac
+    exit 0
+fi
+
+case "$1" in
+    panel-toggle)
+        case "${2:-} ${3:-}" in
+            "launcher /emo"*) mac spotlight emoji ;;
+            "launcher "*)     mac spotlight toggle ;;
+            "clipboard "*)    mac spotlight clipboard ;;
+            "control-center "*) mac controlcenter toggle ;;
+            "wallpaper "*)    mac wallpapers toggle ;;
+            "session "*)      if [ -n "${NIRI_SOCKET:-}" ]; then niri msg action quit; else note "No session menu in MacShell yet: use the Apple menu"; fi ;;
+            *)                note "No MacShell equivalent for: panel-toggle ${2:-}" ;;
+        esac ;;
+    settings-toggle|settings-open*) mac settings toggle ;;
+    session)
+        case "${2:-}" in
+            lock)     lock ;;
+            suspend)  lock; sleep 1; systemctl suspend ;;
+            shutdown) systemctl poweroff ;;
+            reboot)   systemctl reboot ;;
+            logout)   [ -n "${NIRI_SOCKET:-}" ] && niri msg action quit --skip-confirmation ;;
+        esac ;;
+    volume-up)       mac hardware volumeUp || wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+ ;;
+    volume-down)     mac hardware volumeDown || wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- ;;
+    volume-mute)     mac hardware mute || wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
+    mic-mute)        mac hardware micMute || wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle ;;
+    brightness-up)   mac hardware brightnessUp ;;
+    brightness-down) mac hardware brightnessDown ;;
+    media)
+        case "${2:-}" in
+            toggle|play-pause) media PlayPause ;;
+            next)              media Next ;;
+            previous|prev)     media Previous ;;
+        esac ;;
+    screenshot-fullscreen) mac screenshot screen ;;
+    screenshot-region)     mac screenshot region ;;
+    screenshot-window)     mac screenshot window ;;
+    wallpaper-random)
+        dir=$(sed -n 's/^directory *= *"\(.*\)"/\1/p' "$CONF/noctalia/config.toml" 2>/dev/null | head -n1)
+        dir=$(printf %s "${dir:-$HOME/Pictures/Wallpapers}" | sed "s#^~#$HOME#")
+        f=$(find "$dir" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) 2>/dev/null | shuf -n1)
+        [ -n "$f" ] && mac wallpapers set "$f" ;;
+    *) note "No MacShell equivalent for: $*" ;;
+esac

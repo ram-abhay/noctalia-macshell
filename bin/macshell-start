@@ -31,8 +31,36 @@ if [ -z "${XDG_CURRENT_DESKTOP:-}" ]; then
     if [ -n "${NIRI_SOCKET:-}" ]; then export XDG_CURRENT_DESKTOP=niri
     elif [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then export XDG_CURRENT_DESKTOP=Hyprland; fi
 fi
+# niri: MacShell speaks Hyprland. Start the translator (compat/niri-hypr-compat) and point MacShell at it:
+# HYPRLAND_INSTANCE_SIGNATURE selects its sockets, and a private PATH entry provides `hyprctl`.
+COMPAT_PID=""
+if [ -n "${NIRI_SOCKET:-}" ] && [ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]; then
+    REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+    if [ -x "$REPO/compat/niri-hypr-compat" ]; then
+        export HYPRLAND_INSTANCE_SIGNATURE="noctalia-macshell-niri"
+        export PATH="$REPO/compat:$PATH"
+        pkill -u "$(id -u)" -f 'niri-hypr-compat daemon' 2>/dev/null
+        "$REPO/compat/niri-hypr-compat" daemon >/dev/null 2>&1 &
+        COMPAT_PID=$!
+        trap 'kill $COMPAT_PID 2>/dev/null' EXIT
+        trap 'kill $COMPAT_PID 2>/dev/null; exit 143' TERM INT
+        i=0; while [ "$i" -lt 25 ] && [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock" ]; do sleep 0.2; i=$((i + 1)); done
+        log "niri: compat daemon started (pid $COMPAT_PID)"
+    else
+        log "niri: compat/niri-hypr-compat missing, Hyprland features will not work"
+    fi
+fi
 if [ -f "$AUTO" ]; then set -a; . "$AUTO"; set +a; fi
 if [ -f "$CONF/macshell/env" ]; then set -a; . "$CONF/macshell/env"; set +a; fi
+# Quickshell built against an older Qt than the one installed (Arch/CachyOS rebuild lag): its icon loader uses Qt
+# internals and crashes on big SVG icon themes (seen with Papirus, Qt 6.12.0 -> 6.12.1). Use Adwaita until quickshell
+# is rebuilt; the check clears itself when the versions match again.
+QS_QT=$(strings -n 5 "$(command -v quickshell || command -v qs)" 2>/dev/null | grep -m1 -xE '6\.[0-9]+\.[0-9]+')
+RT_QT=$(qtpaths6 --qt-version 2>/dev/null || /usr/lib/qt6/bin/qtpaths --qt-version 2>/dev/null)
+if [ -n "$QS_QT" ] && [ -n "$RT_QT" ] && [ "$QS_QT" != "$RT_QT" ] && [ -z "${QS_ICON_THEME:-}" ]; then
+    export QS_ICON_THEME=Adwaita
+    log "quickshell built for Qt $QS_QT but Qt $RT_QT is installed: using Adwaita icons until quickshell is rebuilt"
+fi
 # icon theme: yours (QS_ICON_THEME or qt6ct), else the GTK one, else the first well-known installed theme
 if [ -z "${QS_ICON_THEME:-}" ] && [ -z "${QT_QPA_PLATFORMTHEME:-}" ]; then
     has_theme() { [ -f "/usr/share/icons/$1/index.theme" ] || [ -f "$HOME/.local/share/icons/$1/index.theme" ] || [ -f "$HOME/.icons/$1/index.theme" ]; }
@@ -50,10 +78,23 @@ if [ -z "${QS_ICON_THEME:-}" ] && [ -z "${QT_QPA_PLATFORMTHEME:-}" ]; then
     [ -n "$t" ] && export QS_ICON_THEME="$t"
 fi
 
+# ── wallpaper: Noctalia drew it; now awww does (MacShell's own wallpaper tool). Start with Noctalia's last picture;
+# MacShell re-applies the wallpaper you pick in it later on.
+if command -v awww-daemon >/dev/null 2>&1; then
+    (
+        awww query >/dev/null 2>&1 || setsid awww-daemon >/dev/null 2>&1 &
+        n=0; while [ "$n" -lt 20 ]; do awww query >/dev/null 2>&1 && break; n=$((n + 1)); sleep 0.25; done
+        wp=$(head -n1 "${XDG_STATE_HOME:-$HOME/.local/state}/noctalia-macshell/wallpaper" 2>/dev/null)
+        if [ -f "$wp" ]; then awww img "$wp" --transition-type none >/dev/null 2>&1; else awww restore >/dev/null 2>&1; fi
+    ) &
+else
+    log "awww is not installed: no wallpaper (install it with: sudo pacman -S awww)"
+fi
+
 # ── run the shell; restart it when it crashes. After repeated quick crashes try simpler graphics settings
 # (OpenGL, then the basic render loop, then software drawing = no Liquid Glass). A setting that works is
 # remembered in $AUTO (delete that file to go back to the defaults).
-applied=""; soft=0
+applied=""; soft=0; recent=""
 rung() {
     [ "$1" -ge 2 ] || return 0
     if [ -z "${QSG_RHI_BACKEND:-}" ]; then export QSG_RHI_BACKEND=opengl; applied="$applied QSG_RHI_BACKEND=opengl"; fi
@@ -79,6 +120,9 @@ while :; do
     now=$(date +%s)
     log "qs exited with code $rc after $((now - start)) s"
     if [ $((now - start)) -lt 5 ]; then fast=$((fast + 1)); else fast=0; fi
+    # crashes a few seconds in (not "fast") must not loop forever either: 4 crashes within 2 minutes -> give up
+    recent="$(for t in $recent; do [ $((now - t)) -lt 120 ] && printf '%s ' "$t"; done)$now"
+    if [ "$(echo $recent | wc -w)" -ge 4 ]; then fast=6; fi
     if [ "$fast" -ge 6 ]; then
         log "giving up after repeated crashes, handing over to Noctalia"
         exec "$HOME/.local/bin/shell-switch" noctalia

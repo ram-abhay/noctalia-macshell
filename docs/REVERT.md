@@ -33,6 +33,18 @@ This switches to Noctalia, removes the include/require line and puts back the or
 
    Then go back with `Ctrl+Alt+F1` (or reboot).
 
+## Stuck on the lock screen
+
+MacLock uses your normal login password. If it does not take it, or the lock screen is blank:
+
+1. `Ctrl+Alt+F3`, log in on the text console.
+2. Find out why: `tail -50 ~/.local/state/macshell/MacShell.log` and `ls /run/user/$(id -u)/quickshell/by-id/`.
+3. Unlocking needs a lock client that accepts the password. Start Noctalia's:
+   `WAYLAND_DISPLAY=wayland-1 noctalia & sleep 2; WAYLAND_DISPLAY=wayland-1 noctalia msg session lock`
+   then go back with `Ctrl+Alt+F1` (or F2) and unlock with Noctalia. Killing the locker does **not** unlock niri:
+   that is on purpose, so a crash can never leave the screen open.
+4. Switch back to Noctalia for good with `shell-switch noctalia`.
+
 ## Restore a whole snapshot
 
 Every `setup.sh install`, `uninstall` and `restore` first copies niri, Hyprland, Noctalia, Alacritty, kitty, GTK, qt6ct and fish config to `~/.local/share/noctalia-macshell/backups/<timestamp>/`.

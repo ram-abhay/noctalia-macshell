@@ -48,6 +48,8 @@ stop_noctalia() {
 stop_macshell() {
     # stop the restart loop first, then the shell itself
     pkill -u "$(id -u)" -f '(^|/)macshell-start( |$)' 2>/dev/null
+    pkill -u "$(id -u)" -f 'niri-hypr-compat daemon' 2>/dev/null
+    pkill -u "$(id -u)" -x awww-daemon 2>/dev/null      # Noctalia draws its own wallpaper
     macshell_running || return 0
     log "stopping MacShell"
     qs kill -c "$QS_NAME" >/dev/null 2>&1 || pkill -u "$(id -u)" -f "(qs|quickshell)( .*)? (-c|--config) $QS_NAME"
@@ -66,12 +68,17 @@ start_macshell() {
         say critical "MacShell is not installed (~/.config/quickshell/$QS_NAME missing). Staying on Noctalia."
         start_noctalia; return 1
     fi
+    # remember Noctalia's wallpaper, so MacShell starts with the same picture (macshell-start applies it with awww)
+    if noctalia_running; then
+        wp=$(noctalia msg wallpaper-get 2>/dev/null | head -n1)
+        [ -f "$wp" ] && printf '%s\n' "$wp" > "$STATE_DIR/wallpaper"
+    fi
     stop_noctalia
     log "starting MacShell"
     setsid -f "$HOME/.local/bin/macshell-start" "$QS_NAME" >/dev/null 2>&1
-    # health check: process alive and answering IPC within 10 s, otherwise go back to Noctalia
+    # health check: process alive and answering IPC within 20 s (a cold start takes ~11 s), otherwise go back to Noctalia
     i=0
-    while [ "$i" -lt 50 ]; do
+    while [ "$i" -lt 100 ]; do
         if macshell_running && qs ipc -c "$QS_NAME" show >/dev/null 2>&1; then
             echo macshell > "$SAVED"; log "MacShell is up"; return 0
         fi

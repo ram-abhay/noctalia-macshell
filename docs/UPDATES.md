@@ -9,6 +9,7 @@ Nothing in this fork lives in package-owned folders, so pacman never overwrites 
 | `noctalia` | none | updates normally; it is your fallback shell |
 | `quickshell` | medium | Quickshell's QML API changes between versions; MacShell may log errors or not start. The switcher then falls back to Noctalia by itself. |
 | `qt6-*` | medium | if Qt is updated but `quickshell` is not rebuilt, Quickshell warns "built against Qt X but the system has Qt Y" and may crash. **This is the case right now** (built against 6.12.0, system 6.12.1). Usually fixed by the next `quickshell` rebuild in the repos. |
+| icon theme | medium | with a Qt mismatch, Quickshell crashes on big SVG icon themes (Papirus). `macshell-start` then uses Adwaita by itself (log line "using Adwaita icons until quickshell is rebuilt"); Papirus comes back once the versions match. |
 | `qt6-shadertools` | low | needed to recompile the glass shader; without it the shell uses the prebuilt `.qsb` files or plain blur |
 | `niri` / `hyprland` | low–medium | niri/Hyprland IPC output can change; the compositor layer (planned) keeps this in one place |
 
@@ -25,6 +26,10 @@ Tested versions:
 | Date | Machine | quickshell | Qt | niri / Hyprland | Result |
 |---|---|---|---|---|---|
 | 2026-11-27 | laptop | 0.3.2 | 6.12.1 | niri 26.04 | starts; Hyprland-only parts fail (expected, port not done) |
+| 2026-11-27 | laptop | 0.3.2-1.1 | 6.12.1-1.1 | niri 26.04 | runs through `niri-hypr-compat`, no Hyprland errors |
+
+`niri` updates are the main risk for the translator: if niri changes its `event-stream` JSON, MacShell loses its window
+and workspace info (the shell keeps running). Check `~/.local/state/macshell/niri-hypr-compat.log`.
 
 ## Updating the fork itself
 

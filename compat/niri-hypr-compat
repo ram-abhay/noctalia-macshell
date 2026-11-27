@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""niri-hypr-compat: make niri look like Hyprland to MacShell.
+
+MacShell talks to Hyprland in three ways: Quickshell's Hyprland module (two Unix sockets), the `hyprctl` command,
+and Hyprland 0.55 Lua dispatches (`hl.dsp.*`). On niri this program provides all three, translated to niri IPC:
+
+  niri-hypr-compat daemon      serve $XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock (requests)
+                               and .socket2.sock (events), fed by `niri msg --json event-stream`
+  hyprctl ...                  (this file, called through a symlink named hyprctl) forwards to the daemon
+
+Only what MacShell uses is implemented. Anything else answers "ok" (dispatches) or "unknown request" and is logged,
+so a missing feature never crashes the shell. stdlib only. Part of the noctalia-macshell fork (MIT).
+"""
+import asyncio, json, os, re, shlex, socket, sys, time
+
+SIG = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "noctalia-macshell-niri")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+SOCK_DIR = os.path.join(RUNTIME, "hypr", SIG)
+REQ_SOCK = os.path.join(SOCK_DIR, ".socket.sock")
+EVT_SOCK = os.path.join(SOCK_DIR, ".socket2.sock")
+LOG = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "macshell", "niri-hypr-compat.log")
+DEBUG = os.environ.get("MACSHELL_COMPAT_DEBUG") == "1"
+
+
+def log(*a):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        if os.path.exists(LOG) and os.path.getsize(LOG) > 512 * 1024:
+            os.replace(LOG, LOG + ".old")
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%F %T ") + " ".join(str(x) for x in a) + "\n")
+    except OSError:
+        pass
+
+
+def addr(wid):          # Hyprland window address for a niri window id
+    return "0x%x" % int(wid)
+
+
+def wid_of(a):          # niri window id from "0x2a", "address:0x2a" or "2a"
+    a = str(a).strip().strip('"')
+    a = a.split("address:", 1)[-1]
+    try:
+        return int(a, 16)
+    except ValueError:
+        return None
+
+
+class State:
+    def __init__(self):
+        self.windows = {}      # id -> niri window
+        self.workspaces = {}   # id -> niri workspace
+        self.outputs = {}      # name -> niri output
+        self.out_ids = {}      # name -> stable small int (Hyprland monitor id)
+        self.kb = {"names": [], "current_idx": 0}
+        self.focused_win = None
+        self.overview = False
+
+    # ── niri → Hyprland JSON shapes ──
+    def mon_id(self, name):
+        if name not in self.out_ids:
+            self.out_ids[name] = len(self.out_ids)
+        return self.out_ids[name]
+
+    def ws_name(self, ws):
+        return ws.get("name") or str(ws.get("idx"))
+
+    def ws_ref(self, ws):
+        return {"id": ws["id"], "name": self.ws_name(ws)} if ws else {"id": -1, "name": ""}
+
+    def active_ws(self, output):
+        for ws in self.workspaces.values():
+            if ws.get("output") == output and ws.get("is_active"):
+                return ws
+        return None
+
+    def focused_ws(self):
+        for ws in self.workspaces.values():
+            if ws.get("is_focused"):
+                return ws
+        return next(iter(self.workspaces.values()), None)
+
+    def focused_output(self):
+        ws = self.focused_ws()
+        return ws.get("output") if ws else next(iter(self.outputs), "")
+
+    def monitors(self):
+        res, focus = [], self.focused_output()
+        for name, o in sorted(self.outputs.items(), key=lambda kv: self.mon_id(kv[0])):
+            lg = o.get("logical") or {}
+            mode = None
+            if o.get("current_mode") is not None and o.get("modes"):
+                mode = o["modes"][o["current_mode"]]
+            sc = lg.get("scale", 1.0) or 1.0
+            w = mode["width"] if mode else round(lg.get("width", 0) * sc)
+            h = mode["height"] if mode else round(lg.get("height", 0) * sc)
+            res.append({
+                "id": self.mon_id(name), "name": name,
+                "description": " ".join(x for x in (o.get("make"), o.get("model"), o.get("serial")) if x),
+                "make": o.get("make") or "", "model": o.get("model") or "", "serial": o.get("serial") or "",
+                "width": w, "height": h, "refreshRate": (mode["refresh_rate"] / 1000.0) if mode else 60.0,
+                "x": lg.get("x", 0), "y": lg.get("y", 0),
+                "activeWorkspace": self.ws_ref(self.active_ws(name)),
+                "specialWorkspace": {"id": 0, "name": ""},
+                "reserved": [0, 0, 0, 0], "scale": sc, "transform": 0,
+                "focused": name == focus, "dpmsStatus": True, "vrr": bool(o.get("vrr_enabled")),
+                "solitary": "0", "activelyTearing": False, "disabled": lg == {},
+                "currentFormat": "XRGB8888", "mirrorOf": "none",
+                "availableModes": ["%dx%d@%.2fHz" % (m["width"], m["height"], m["refresh_rate"] / 1000.0) for m in o.get("modes") or []],
+            })
+        return res
+
+    def client(self, w):
+        ws = self.workspaces.get(w.get("workspace_id"))
+        out = ws.get("output") if ws else None
+        lay = w.get("layout") or {}
+        size = lay.get("window_size") or lay.get("tile_size") or [0, 0]
+        pos = lay.get("tile_pos_in_workspace_view")
+        o = self.outputs.get(out) or {}
+        lg = o.get("logical") or {}
+        if pos is not None:
+            off = lay.get("window_offset_in_tile") or [0, 0]
+            at = [round(lg.get("x", 0) + pos[0] + off[0]), round(lg.get("y", 0) + pos[1] + off[1])]
+        else:   # niri does not report screen positions for tiled windows: say "whole output" so nothing is drawn off-screen
+            at = [lg.get("x", 0), lg.get("y", 0)]
+        ts = w.get("focus_timestamp") or {}
+        return {
+            "address": addr(w["id"]), "mapped": True, "hidden": False,
+            "at": at, "size": [round(size[0]), round(size[1])],
+            "workspace": self.ws_ref(ws), "floating": bool(w.get("is_floating")), "pseudo": False,
+            "monitor": self.mon_id(out) if out else -1,
+            "class": w.get("app_id") or "", "title": w.get("title") or "",
+            "initialClass": w.get("app_id") or "", "initialTitle": w.get("title") or "",
+            "pid": w.get("pid") or -1, "xwayland": False, "pinned": False,
+            "fullscreen": 0, "fullscreenClient": 0, "grouped": [], "tags": [], "swallowing": "0x0",
+            "focusHistoryID": 0, "inhibitingIdle": False, "xdgTag": "", "xdgDescription": "",
+            "_ts": ts.get("secs", 0) + ts.get("nanos", 0) / 1e9,
+        }
+
+    def clients(self):
+        cl = [self.client(w) for w in self.windows.values()]
+        cl.sort(key=lambda c: -c["_ts"])
+        for i, c in enumerate(cl):
+            c["focusHistoryID"] = i
+            del c["_ts"]
+        return cl
+
+    def workspaces_json(self):
+        res = []
+        for ws in sorted(self.workspaces.values(), key=lambda w: (w.get("output") or "", w.get("idx", 0))):
+            wins = [w for w in self.windows.values() if w.get("workspace_id") == ws["id"]]
+            last = self.windows.get(ws.get("active_window_id")) or {}
+            out = ws.get("output") or ""
+            res.append({
+                "id": ws["id"], "name": self.ws_name(ws), "monitor": out, "monitorID": self.mon_id(out) if out else -1,
+                "windows": len(wins), "hasfullscreen": False,
+                "lastwindow": addr(last["id"]) if last else "0x0", "lastwindowtitle": last.get("title", ""),
+                "ispersistent": bool(ws.get("name")),
+            })
+        return res
+
+    def activewindow(self):
+        w = self.windows.get(self.focused_win)
+        if not w:
+            return {}
+        c = self.client(w)
+        c.pop("_ts", None)
+        return c
+
+    def devices(self):
+        names = self.kb.get("names") or []
+        idx = self.kb.get("current_idx", 0)
+        active = names[idx] if 0 <= idx < len(names) else ""
+        return {"mice": [], "keyboards": [{"address": "0x1", "name": "niri-keyboard", "rules": "", "model": "",
+                                            "layout": ",".join(names), "variant": "", "options": "",
+                                            "active_keymap": active, "capsLock": False, "numLock": False, "main": True}],
+                "tablets": [], "touch": [], "switches": []}
+
+
+class Compat:
+    def __init__(self):
+        self.st = State()
+        self.listeners = set()
+
+    # ── events to socket2 listeners ──
+    def emit(self, name, data=""):
+        line = f"{name}>>{data}\n".encode()
+        if DEBUG:
+            log("event", line.decode().strip())
+        for wr in list(self.listeners):
+            try:
+                wr.write(line)
+            except Exception:
+                self.listeners.discard(wr)
+
+    async def refresh_outputs(self):
+        out = await run(["niri", "msg", "--json", "outputs"])
+        try:
+            outs = json.loads(out)
+        except ValueError:
+            return
+        old = set(self.st.outputs)
+        self.st.outputs = outs
+        for n in outs:
+            if n not in old:
+                o = outs[n]
+                self.emit("monitoradded", n)
+                self.emit("monitoraddedv2", f"{self.st.mon_id(n)},{n},{o.get('make') or ''} {o.get('model') or ''}")
+        for n in old - set(outs):
+            self.emit("monitorremoved", n)
+            self.emit("monitorremovedv2", f"{self.st.out_ids.get(n, -1)},{n},")
+
+    # ── niri event-stream ──
+    def on_niri(self, ev):
+        st = self.st
+        (kind, d), = ev.items()
+        if kind == "WorkspacesChanged":
+            old = st.workspaces
+            new = {w["id"]: w for w in d["workspaces"]}
+            prev_focus = st.focused_ws()
+            st.workspaces = new
+            for i in new.keys() - old.keys():
+                self.emit("createworkspace", st.ws_name(new[i]))
+                self.emit("createworkspacev2", f"{i},{st.ws_name(new[i])}")
+            for i in old.keys() - new.keys():
+                self.emit("destroyworkspace", st.ws_name(old[i]))
+                self.emit("destroyworkspacev2", f"{i},{st.ws_name(old[i])}")
+            for i in new.keys() & old.keys():
+                if new[i].get("output") != old[i].get("output"):
+                    self.emit("moveworkspacev2", f"{i},{st.ws_name(new[i])},{new[i].get('output')}")
+                if st.ws_name(new[i]) != st.ws_name(old[i]):
+                    self.emit("renameworkspace", f"{i},{st.ws_name(new[i])}")
+            f = st.focused_ws()
+            if f and (not prev_focus or prev_focus["id"] != f["id"]):
+                self.focus_ws_events(f, prev_focus)
+            asyncio.get_running_loop().create_task(self.refresh_outputs())
+        elif kind == "WorkspaceActivated":
+            prev = st.focused_ws()
+            ws = st.workspaces.get(d["id"])
+            if ws:
+                for o in st.workspaces.values():
+                    if o.get("output") == ws.get("output"):
+                        o["is_active"] = o["id"] == ws["id"]
+                    if d.get("focused"):
+                        o["is_focused"] = o["id"] == ws["id"]
+                if d.get("focused"):
+                    self.focus_ws_events(ws, prev)
+                else:
+                    self.emit("workspace", st.ws_name(ws))
+                    self.emit("workspacev2", f"{ws['id']},{st.ws_name(ws)}")
+        elif kind == "WorkspaceActiveWindowChanged":
+            ws = st.workspaces.get(d["workspace_id"])
+            if ws:
+                ws["active_window_id"] = d.get("active_window_id")
+        elif kind == "WindowsChanged":
+            st.windows = {w["id"]: w for w in d["windows"]}
+            for w in st.windows.values():
+                if w.get("is_focused"):
+                    st.focused_win = w["id"]
+        elif kind == "WindowOpenedOrChanged":
+            w = d["window"]
+            old = st.windows.get(w["id"])
+            st.windows[w["id"]] = w
+            a = addr(w["id"])[2:]
+            ws = st.workspaces.get(w.get("workspace_id"))
+            if old is None:
+                self.emit("openwindow", f"{a},{st.ws_name(ws) if ws else ''},{w.get('app_id') or ''},{w.get('title') or ''}")
+            else:
+                if old.get("title") != w.get("title"):
+                    self.emit("windowtitle", a)
+                    self.emit("windowtitlev2", f"{a},{w.get('title') or ''}")
+                if old.get("workspace_id") != w.get("workspace_id") and ws:
+                    self.emit("movewindow", f"{a},{st.ws_name(ws)}")
+                    self.emit("movewindowv2", f"{a},{ws['id']},{st.ws_name(ws)}")
+                if old.get("is_floating") != w.get("is_floating"):
+                    self.emit("changefloatingmode", f"{a},{1 if w.get('is_floating') else 0}")
+                if w.get("is_urgent") and not old.get("is_urgent"):
+                    self.emit("urgent", a)
+            if w.get("is_focused") and st.focused_win != w["id"]:
+                self.focus_win_events(w["id"])
+        elif kind == "WindowClosed":
+            st.windows.pop(d["id"], None)
+            self.emit("closewindow", addr(d["id"])[2:])
+            if st.focused_win == d["id"]:
+                st.focused_win = None
+        elif kind == "WindowFocusChanged":
+            for w in st.windows.values():
+                w["is_focused"] = w["id"] == d.get("id")
+            self.focus_win_events(d.get("id"))
+        elif kind == "WindowFocusTimestampChanged":
+            w = st.windows.get(d.get("id"))
+            if w:
+                w["focus_timestamp"] = d.get("focus_timestamp")
+        elif kind == "WindowUrgencyChanged":
+            w = st.windows.get(d["id"])
+            if w:
+                w["is_urgent"] = d.get("urgent")
+                if d.get("urgent"):
+                    self.emit("urgent", addr(d["id"])[2:])
+        elif kind == "WindowLayoutsChanged":
+            for wid, lay in d.get("changes", []):
+                w = st.windows.get(wid)
+                if w:
+                    w["layout"] = lay
+        elif kind == "KeyboardLayoutsChanged":
+            st.kb = d["keyboard_layouts"]
+            self.emit_layout()
+        elif kind == "KeyboardLayoutSwitched":
+            st.kb["current_idx"] = d["idx"]
+            self.emit_layout()
+        elif kind == "OverviewOpenedOrClosed":
+            st.overview = d.get("is_open", False)
+        elif kind == "ConfigLoaded":
+            self.emit("configreloaded")
+
+    def focus_ws_events(self, ws, prev):
+        st = self.st
+        self.emit("workspace", st.ws_name(ws))
+        self.emit("workspacev2", f"{ws['id']},{st.ws_name(ws)}")
+        if not prev or prev.get("output") != ws.get("output"):
+            self.emit("focusedmon", f"{ws.get('output')},{st.ws_name(ws)}")
+            self.emit("focusedmonv2", f"{ws.get('output')},{ws['id']}")
+
+    def focus_win_events(self, wid):
+        st = self.st
+        st.focused_win = wid
+        w = st.windows.get(wid) if wid is not None else None
+        if w:
+            self.emit("activewindow", f"{w.get('app_id') or ''},{w.get('title') or ''}")
+            self.emit("activewindowv2", addr(wid)[2:])
+        else:
+            self.emit("activewindow", ",")
+            self.emit("activewindowv2", "")
+
+    def emit_layout(self):
+        names = self.st.kb.get("names") or []
+        i = self.st.kb.get("current_idx", 0)
+        self.emit("activelayout", f"niri-keyboard,{names[i] if 0 <= i < len(names) else ''}")
+
+    # ── requests (.socket.sock and hyprctl) ──
+    async def request(self, req):
+        req = req.strip()
+        flags = ""
+        m = re.match(r"^([a-z]*)/(.*)$", req, re.S)
+        if m and " " not in m.group(1):
+            flags, req = m.group(1), m.group(2)
+        if req.startswith("[[BATCH]]"):
+            outs = [await self.request(r) for r in req[9:].split(";") if r.strip()]
+            return "\n\n".join(outs)
+        cmd, _, arg = req.partition(" ")
+        st = self.st
+        js = "j" in flags
+        if cmd == "clients":
+            return json.dumps(st.clients()) if js else "\n".join(f"Window {c['address'][2:]} -> {c['title']}" for c in st.clients())
+        if cmd == "monitors":
+            return json.dumps(st.monitors()) if js else "\n".join(f"Monitor {m['name']} (ID {m['id']})" for m in st.monitors())
+        if cmd == "workspaces":
+            return json.dumps(st.workspaces_json())
+        if cmd == "activeworkspace":
+            f = st.focused_ws()
+            return json.dumps(next((w for w in st.workspaces_json() if f and w["id"] == f["id"]), {}))
+        if cmd == "activewindow":
+            return json.dumps(st.activewindow()) if js else (st.activewindow().get("title") or "Invalid")
+        if cmd == "devices":
+            return json.dumps(st.devices())
+        if cmd in ("status", "version"):
+            return json.dumps({"branch": "niri-compat", "tag": "niri", "version": "0.55.0", "commit": "", "flags": []})
+        if cmd == "layers":
+            return json.dumps({})
+        if cmd in ("getoption",):
+            return json.dumps({"option": arg, "int": 0, "float": 0.0, "str": "", "set": False})
+        if cmd == "cursorpos":
+            return json.dumps({"x": 0, "y": 0}) if js else "0, 0"
+        if cmd == "dispatch":
+            return await self.dispatch(arg)
+        if cmd == "eval":
+            return await self.lua(arg)
+        if cmd in ("keyword", "reload", "setcursor", "notify", "dismissnotify", "seterror", "switchxkblayout", "setprop", "hyprpaper", "plugin", "output"):
+            if cmd == "switchxkblayout":
+                await self.niri_action(["switch-layout", "prev" if arg.endswith(" prev") else "next"])
+            log("ignored request:", req[:200])
+            return "ok"
+        log("unknown request:", req[:200])
+        return "unknown request"
+
+    async def niri_action(self, args):
+        out = await run(["niri", "msg", "action"] + [str(a) for a in args])
+        if DEBUG:
+            log("niri action", args, out.strip()[:200])
+        return "ok"
+
+    def ws_target(self, ref):
+        """Hyprland workspace reference -> niri focus-workspace reference (name or idx)."""
+        st, ref = self.st, str(ref).strip().strip('"')
+        ref = ref.replace("name:", "")
+        if ref.lstrip("+-").isdigit() and not ref[0] in "+-":
+            ws = st.workspaces.get(int(ref))
+            if ws:
+                return ws.get("name") or str(ws.get("idx"))
+            return ref
+        return ref
+
+    async def dispatch(self, arg):
+        arg = arg.strip()
+        if arg.startswith("hl.") or "hl.dsp" in arg:
+            return await self.lua(arg)
+        d, _, rest = arg.partition(" ")
+        rest = rest.strip()
+        if d == "focuswindow":
+            w = self.resolve_window(rest)
+            if w is not None:
+                return await self.niri_action(["focus-window", "--id", w])
+        elif d == "killactive":
+            return await self.niri_action(["close-window"])
+        elif d == "closewindow":
+            w = self.resolve_window(rest)
+            return await self.niri_action(["close-window", "--id", w]) if w is not None else "ok"
+        elif d == "workspace":
+            if rest in ("e+1", "+1", "r+1", "m+1"):
+                return await self.niri_action(["focus-workspace-down"])
+            if rest in ("e-1", "-1", "r-1", "m-1"):
+                return await self.niri_action(["focus-workspace-up"])
+            return await self.niri_action(["focus-workspace", self.ws_target(rest)])
+        elif d == "exit":
+            return await self.niri_action(["quit", "--skip-confirmation"])
+        elif d == "exec":
+            await run(["sh", "-c", f"setsid -f sh -c {shlex.quote(rest)} >/dev/null 2>&1"])
+            return "ok"
+        elif d == "fullscreen":
+            return await self.niri_action(["fullscreen-window"])
+        elif d == "togglefloating":
+            return await self.niri_action(["toggle-window-floating"])
+        elif d == "focusmonitor":
+            return await self.niri_action(["focus-monitor", rest])
+        log("ignored dispatch:", arg[:200])
+        return "ok"
+
+    async def lua(self, code):
+        """Translate the Hyprland 0.55 Lua dispatches MacShell uses. Everything else is a no-op on niri."""
+        code = code.strip()
+        m = re.search(r"hl\.dsp\.([a-z_.]+)\s*\(\s*(\{.*\})?\s*\)", code, re.S)
+        if not m:
+            if code.startswith(("hl.bind", "hl.layer_rule", "hl.window_rule", "hl.config", "hl.monitor", "hl.on", "macshell_")):
+                return "ok"     # config-time things: niri gets these from its own config (niri/macshell.kdl)
+            log("ignored lua:", code[:200])
+            return "ok"
+        fn, body = m.group(1), m.group(2) or ""
+        kv = dict(re.findall(r'(\w+)\s*=\s*("[^"]*"|[-\w.]+)', body))
+        kv = {k: v.strip('"') for k, v in kv.items()}
+        if "window" in kv:
+            w = self.resolve_window(kv["window"])
+            if w is None:
+                # never fall through to "the focused window": MacShell names its own windows (Settings, About) by
+                # title, and acting on whatever window has focus instead resized the user's windows
+                if DEBUG:
+                    log("no window matches", kv["window"], "for", fn)
+                return "ok"
+        else:
+            w = None
+        idarg = ["--id", w] if w is not None else []
+        if fn == "focus":
+            if w is not None:
+                return await self.niri_action(["focus-window", "--id", w])
+            if "workspace" in kv:
+                return await self.niri_action(["focus-workspace", self.ws_target(kv["workspace"])])
+            if "monitor" in kv:
+                return await self.niri_action(["focus-monitor", kv["monitor"]])
+        elif fn == "window.close":
+            return await self.niri_action(["close-window"] + idarg)
+        elif fn == "exit":
+            return await self.niri_action(["quit", "--skip-confirmation"])
+        elif fn == "window.fullscreen":
+            if kv.get("mode") == "maximized":
+                return "ok"     # niri's maximize-column is a toggle and cannot be "unset" safely: skip
+            if kv.get("action") in (None, "toggle", "set", "enable"):
+                return await self.niri_action(["fullscreen-window"] + idarg)
+        elif fn == "window.float":
+            act = kv.get("action", "toggle")
+            sub = {"enable": "move-window-to-floating", "disable": "move-window-to-tiling"}.get(act, "toggle-window-floating")
+            return await self.niri_action([sub] + idarg)
+        elif fn == "window.center":
+            return await self.niri_action(["center-window"] + idarg)
+        elif fn == "window.resize" and "x" in kv and "y" in kv:
+            await self.niri_action(["set-window-width"] + idarg + [kv["x"]])
+            return await self.niri_action(["set-window-height"] + idarg + [kv["y"]])
+        elif fn == "window.move":
+            if "workspace" in kv:
+                args = ["move-window-to-workspace"] + (["--window-id", w] if w is not None else [])
+                if kv.get("follow") == "false":
+                    args += ["--focus", "false"]
+                return await self.niri_action(args + [self.ws_target(kv["workspace"])])
+            if "x" in kv and "y" in kv and w is not None:
+                win = self.st.windows.get(w)
+                if win and win.get("is_floating"):
+                    ws = self.st.workspaces.get(win.get("workspace_id")) or {}
+                    lg = (self.st.outputs.get(ws.get("output")) or {}).get("logical") or {}
+                    x = float(kv["x"]) - lg.get("x", 0)
+                    y = float(kv["y"]) - lg.get("y", 0)
+                    return await self.niri_action(["move-floating-window", "--id", w, "-x", str(x), "-y", str(y)])
+        elif fn == "workspace.toggle_special":
+            return "ok"
+        elif fn == "exec_cmd":
+            c = re.search(r'exec_cmd\s*\(\s*"((?:[^"\\]|\\.)*)"', code)
+            if c:
+                await run(["sh", "-c", f"setsid -f sh -c {shlex.quote(c.group(1))} >/dev/null 2>&1"])
+            return "ok"
+        if DEBUG:
+            log("no-op lua:", fn, kv)
+        return "ok"
+
+    def resolve_window(self, sel):
+        """Hyprland window selector -> niri window id, or None. Supports address:, title:, class:, initialtitle:,
+        initialclass:, pid:, activewindow. Regexes match the whole string, as in Hyprland."""
+        sel = str(sel).strip().strip('"')
+        st = self.st
+        if sel in ("activewindow", "active"):
+            return st.focused_win
+        kind, _, val = sel.partition(":")
+        if not _:
+            w = wid_of(sel)
+            return w if w in st.windows else None
+        kind = kind.lower()
+        if kind == "address":
+            w = wid_of(val)
+            return w if w in st.windows else None
+        if kind == "pid":
+            return next((i for i, w in st.windows.items() if str(w.get("pid")) == val), None)
+        field = {"title": "title", "initialtitle": "title", "class": "app_id", "initialclass": "app_id"}.get(kind)
+        if not field:
+            return None
+        try:
+            rx = re.compile(val)
+        except re.error:
+            return None
+        for i, w in st.windows.items():
+            if rx.fullmatch(w.get(field) or ""):
+                return i
+        return None
+
+    # ── servers ──
+    async def serve_req(self, reader, writer):
+        try:
+            data = await asyncio.wait_for(reader.read(65536), 2)
+            resp = await self.request(data.decode(errors="replace"))
+            writer.write(resp.encode())
+            await writer.drain()
+        except Exception as e:
+            log("request error:", repr(e))
+        finally:
+            writer.close()
+
+    async def serve_evt(self, reader, writer):
+        self.listeners.add(writer)
+        try:
+            await reader.read()      # held open until the client goes away
+        except (ConnectionError, OSError):
+            pass                     # the client crashed or quit
+        finally:
+            self.listeners.discard(writer)
+            writer.close()
+
+    async def niri_stream(self):
+        while True:
+            try:
+                p = await asyncio.create_subprocess_exec("niri", "msg", "--json", "event-stream",
+                                                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                async for line in p.stdout:
+                    try:
+                        self.on_niri(json.loads(line))
+                    except Exception as e:
+                        log("event error:", repr(e), line[:200])
+                await p.wait()
+            except Exception as e:
+                log("event-stream error:", repr(e))
+            log("niri event-stream ended, reconnecting in 2 s")
+            await asyncio.sleep(2)
+
+    async def main(self):
+        os.makedirs(SOCK_DIR, exist_ok=True)
+        for s in (REQ_SOCK, EVT_SOCK):
+            if os.path.exists(s):
+                os.unlink(s)
+        await self.refresh_outputs()
+        task = asyncio.create_task(self.niri_stream())
+        r = await asyncio.start_unix_server(self.serve_req, REQ_SOCK)
+        e = await asyncio.start_unix_server(self.serve_evt, EVT_SOCK)
+        log(f"serving {SOCK_DIR}")
+        async with r, e:
+            await asyncio.gather(task, r.serve_forever(), e.serve_forever())
+
+
+async def run(cmd):
+    try:
+        p = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await p.communicate()
+        return out.decode(errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def hyprctl(argv):
+    """Minimal hyprctl: forwards to the daemon's request socket."""
+    flags, rest = "", []
+    for a in argv:
+        if a in ("-j", "--json"):
+            flags += "j"
+        elif a.startswith("--instance") or a == "-i":
+            continue
+        else:
+            rest.append(a)
+    if not rest:
+        print("usage: hyprctl [-j] <command> [args] (niri compat)")
+        return 1
+    if rest[0] == "--batch":
+        req = "[[BATCH]]" + " ".join(rest[1:])
+    else:
+        req = " ".join(rest)
+    req = (flags + "/" if flags else "") + req
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3)
+        s.connect(REQ_SOCK)
+        s.sendall(req.encode())
+        s.shutdown(socket.SHUT_WR)
+        out = b""
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            out += b
+        sys.stdout.write(out.decode(errors="replace"))
+        if not out.endswith(b"\n"):
+            sys.stdout.write("\n")
+        return 0
+    except OSError as e:
+        print(f"hyprctl (niri compat): daemon not reachable at {REQ_SOCK}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    if os.path.basename(sys.argv[0]) == "hyprctl":
+        sys.exit(hyprctl(sys.argv[1:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "daemon":
+        try:
+            asyncio.run(Compat().main())
+        except KeyboardInterrupt:
+            pass
+    elif len(sys.argv) > 1 and sys.argv[1] == "hyprctl":
+        sys.exit(hyprctl(sys.argv[2:]))
+    else:
+        print(__doc__)

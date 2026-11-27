@@ -13,8 +13,13 @@ Upstream's own README is kept as [README.upstream.md](README.upstream.md). Based
 | Part | State |
 |---|---|
 | Shell switcher (launcher entries, keybinds, autostart, auto-fallback) | done, niri tested; Hyprland snippet written, not tested yet |
-| MacShell on niri | starts, but window list / workspaces / active window still call Hyprland and fail |
-| Compositor layer (niri + Hyprland backends) | not started |
+| MacShell on niri | runs through `compat/niri-hypr-compat` (niri → Hyprland translator); no Hyprland errors left in a test run |
+| Your shell keybinds under MacShell | done (`shell-ipc`, generated `cfg/shell-binds.kdl`) |
+| Lock screen under MacShell | MacLock, falls back to Noctalia's lock; not tested with a real lock yet |
+| Wallpaper under MacShell | awww, starts with Noctalia's current wallpaper |
+| Live window previews / glass over windows on niri | not possible yet: niri does not report where tiled windows are |
+| Icons | Papirus, or Adwaita while quickshell is built for an older Qt (it crashes on Papirus then) |
+| App name in the menu bar | shows the app id (`com.anthropic.Claude`) on niri, to fix |
 | Wallpaper colours for shell + terminals | not started |
 | Battery mode | not started |
 
@@ -49,9 +54,48 @@ Nothing is restarted, and the saved shell starts as Noctalia, so the next login 
 
 The choice is remembered (`~/.local/state/noctalia-macshell/current-shell`) and used at the next login.
 
-**Safety:** if MacShell does not answer within 10 seconds after a switch, or crashes 6 times in a row right after starting, Noctalia is started again on its own. The keybinds are in the compositor, so `Super+Ctrl+Alt+N` works even when the shell is dead.
+**Safety:** if MacShell does not answer within 20 seconds after a switch, or crashes 6 times in a row right after starting, Noctalia is started again on its own. The keybinds are in the compositor, so `Super+Ctrl+Alt+N` works even when the shell is dead.
 
 Logs: `~/.local/state/noctalia-macshell/shell-switch.log`, `~/.local/state/macshell/MacShell.log`.
+
+## How it works on niri
+
+MacShell is written for Hyprland: about 250 places in the bar, Dock and window code ask Hyprland things. Instead of
+rewriting them (which would make every upstream merge painful), [compat/niri-hypr-compat](compat/niri-hypr-compat)
+makes niri look like Hyprland, only for MacShell:
+
+- it follows `niri msg --json event-stream` and serves Hyprland's two IPC sockets
+  (`$XDG_RUNTIME_DIR/hypr/noctalia-macshell-niri/`), answering `j/clients`, `j/monitors`, `j/workspaces`, `j/devices`, ...
+  in Hyprland's JSON format, and sending Hyprland's events (`openwindow`, `workspacev2`, `activewindowv2`, ...)
+- it translates MacShell's actions (Hyprland 0.55 Lua `hl.dsp.*` and classic dispatches) to `niri msg action ...`
+  (focus, close, fullscreen, floating, move to workspace, quit). Everything else is ignored and logged.
+- `compat/hyprctl` is the same program; `macshell-start` puts it first in MacShell's `PATH`
+- it runs only while MacShell runs (started by `macshell-start` when `$NIRI_SOCKET` is set). On Hyprland it never starts.
+
+Log: `~/.local/state/macshell/niri-hypr-compat.log` (`MACSHELL_COMPAT_DEBUG=1` in `~/.config/macshell/env` logs every event).
+
+Side effect: apps started from MacShell inherit `HYPRLAND_INSTANCE_SIGNATURE=noctalia-macshell-niri`. Tools that check
+for Hyprland may think they run on it.
+
+### Dock
+
+The Dock keeps upstream's default, **smart hide**: it hides while a tiled window needs the space and slides in when the
+pointer touches the bottom edge. On niri almost every window is tiled, so it is hidden most of the time; that is
+expected. Change it in MacShell Settings → Dock ("never" keeps it visible and makes niri leave room for it).
+
+### Keybinds
+
+`setup.sh install` copies every niri bind that runs `noctalia msg ...` into `~/.config/niri/cfg/shell-binds.kdl`, with
+`noctalia msg` replaced by [bin/shell-ipc](bin/shell-ipc). That file is included last, so it overrides the originals;
+`keybinds.kdl` itself is not changed. `shell-ipc` passes the command to Noctalia when Noctalia runs, or translates it for
+MacShell (launcher → Spotlight, control center, wallpapers, volume, media, lock, ...).
+**After editing keybinds.kdl, run `bash setup.sh install` again** to regenerate it.
+
+### Lock screen
+
+Under MacShell, `session lock` (Super+L) starts MacLock. It checks the password with `/etc/pam.d/hyprlock` or, when
+hyprlock is not installed, `/etc/pam.d/login` (hyprlock's file is just `auth include login`). If MacLock fails to start,
+`shell-ipc` starts Noctalia and locks with Noctalia's lock screen instead: the key never silently does nothing.
 
 ## Docs
 
