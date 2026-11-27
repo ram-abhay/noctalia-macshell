@@ -23,7 +23,7 @@ Upstream's own README is kept as [README.upstream.md](README.upstream.md). Based
 Needs `quickshell` (and `qt6-shadertools` for the glass shader), both from the CachyOS repos.
 
 ```bash
-git clone <your fork URL> ~/Dokumente/noctalia-macshell
+git clone -b noctalia-macshell https://github.com/ram-abhay/noctalia-macshell ~/Dokumente/noctalia-macshell
 bash ~/Dokumente/noctalia-macshell/setup.sh install
 ```
 
